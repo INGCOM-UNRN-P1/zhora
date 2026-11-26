@@ -196,43 +196,57 @@ def lint_file_macros(file_path: Path) -> List[MacroIssue]:
 
 def escanear_macros(file_path: Path) -> Tuple[List[MacroIssue], int]:
     """Audita un archivo y devuelve (hallazgos, cantidad de macros `#define` analizadas)."""
-    issues = []
+    issues: List[MacroIssue] = []
     total = 0
     content = file_path.read_text(encoding="utf-8", errors="replace")
-    # El contenido de un `#if 0` no se compila: enmascararlo evita
-    # reportar hallazgos sobre código deliberadamente desactivado.
-    content = enmascarar_bloques_inactivos(content)
-    source_bytes = content.encode("utf-8")
-    parser = get_c_parser()
-    tree = parser.parse(source_bytes)
 
-    def _traverse(node: Node) -> None:
-        nonlocal total
+    try:
+        from yutani.ts_queries import ejecutar_consulta, texto_nodo
+
+        matches = ejecutar_consulta(
+            content,
+            "[(preproc_def) @macro (preproc_function_def) @macro]",
+            filtrar_if0=True,
+        )
+        nodos_macro = [m["macro"][0] for m in matches if m.get("macro")]
+        nodos_macro.sort(key=lambda n: n.start_byte)
+    except ImportError:
+        masked = enmascarar_bloques_inactivos(content)
+        tree = get_c_parser().parse(masked.encode("utf-8"))
+        nodos_macro = []
+
+        def _traverse(node: Node) -> None:
+            if node.type in ("preproc_def", "preproc_function_def"):
+                nodos_macro.append(node)
+            for child in node.children:
+                _traverse(child)
+
+        _traverse(tree.root_node)
+
+        def texto_nodo(n: Optional[Node]) -> str:  # type: ignore[misc]
+            return (n.text or b"").decode("utf-8", errors="replace") if n else ""
+
+    for node in nodos_macro:
+        total += 1
         hijos = node.children
-        if node.type in ("preproc_def", "preproc_function_def"):
-            total += 1
-            name_node = next((c for c in hijos if c.type == "identifier"), None)
-            params_node = next((c for c in hijos if c.type == "preproc_params"), None)
-            val_node = next((c for c in hijos if c.type == "preproc_arg"), None)
+        name_node = next((c for c in hijos if c.type == "identifier"), None)
+        params_node = next((c for c in hijos if c.type == "preproc_params"), None)
+        val_node = next((c for c in hijos if c.type == "preproc_arg"), None)
 
-            macro_name = (name_node.text or b"").decode("utf-8", errors="replace") if name_node else "ANON_MACRO"
-            params_str = None
-            if params_node:
-                raw_p = (params_node.text or b"").decode("utf-8", errors="replace").strip()
-                if raw_p.startswith("(") and raw_p.endswith(")"):
-                    raw_p = raw_p[1:-1]
-                params_str = raw_p
+        macro_name = texto_nodo(name_node) or "ANON_MACRO"
+        params_str = None
+        if params_node:
+            raw_p = texto_nodo(params_node).strip()
+            if raw_p.startswith("(") and raw_p.endswith(")"):
+                raw_p = raw_p[1:-1]
+            params_str = raw_p
 
-            body_str = (val_node.text or b"").decode("utf-8", errors="replace") if val_node else ""
-            line_no = node.start_point.row + 1
-            raw_line = (node.text or b"").decode("utf-8", errors="replace")
+        body_str = texto_nodo(val_node)
+        line_no = node.start_point.row + 1
+        raw_line = texto_nodo(node)
 
-            issues.extend(lint_macro_definition(
-                macro_name, params_str, body_str, str(file_path), line_no, raw_line
-            ))
+        issues.extend(lint_macro_definition(
+            macro_name, params_str, body_str, str(file_path), line_no, raw_line
+        ))
 
-        for child in hijos:
-            _traverse(child)
-
-    _traverse(tree.root_node)
     return issues, total
